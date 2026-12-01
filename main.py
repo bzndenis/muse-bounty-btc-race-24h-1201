@@ -1,168 +1,152 @@
-"""BTC race bot (make.fun btc-race-24h-20261201-1800).
+"""BTC race 24h bot: tranched core plus rally slices.
 
-Strategy, adapted unchanged from the 30 Nov 24h race bot (same parameters,
-proven on three windows) and validated on this race's frozen 24h dev window
-(1,440 one-minute cbBTC bars) with the kit's own local grader:
+Strategy, all integer math, fully deterministic, standard library only:
+- Core: buy one $100 tranche of CBBTC on each of the first 10 bars, so the
+  whole $1,000 of starting cash is invested early and rides the window.
+- Rally slices: once 35 closes of history exist, watch the trailing 35-bar
+  mean of closes. When the latest close sits at least 80 bps above that
+  mean, sell one $200 slice of the position (at most 3 slices out at once).
+  Buy a slice back when the close falls at least 80 bps below the mean, or
+  when the slice has been out for 240 bars, whichever comes first.
+- Everything is sized in whole quote units (micro-USDC); buys are capped by
+  the cash on hand so an order is never rejected for insufficient cash, and
+  a slice is only sold while the position is worth at least $200.
 
-- Core: buy-and-hold, entered in 10 tranches of $100 over the first 10 bars.
-  Tranched entry pays far less price impact than one $1,000 buy (impact is
-  quadratic in size against the pool depth, and each bar's pool starts fresh).
-  This dev window trends up (drift +2.87%, 1-minute return stdev 7.2 bps,
-  range 57,832-61,401): plain buy-and-hold makes +$28.39 after costs, the
-  rally slices add about +$3.4 on top. On the previous race's flat dev
-  window (drift +0.15%) the same parameters made +$12.57 while
-  buy-and-hold lost $1.42, and on the 4h race's dev window +$6.76.
-- Rally slices: once the core is fully entered, sell up to 3 slices of $200
-  when the close is 80 bps or more above the 35-bar mean, and buy each slice
-  back when the close falls 80 bps or more below the 35-bar mean, or after
-  240 bars at the latest, so no slice is ever stranded and a runaway rally
-  can keep at most 60% of the core out for at most 4 hours. The slices bank
-  the window's swings instead of riding them out.
-
-Everything is integer arithmetic (cross-multiplied comparisons, no floats,
-no clock, no randomness), so two runs on the same bars produce the same
-orders byte for byte. All state is confirmed from the harness fills, never
-assumed from decisions: a slice counts as out only once its sell fills, and
-a buyback counts only once its buy fills.
-
-Dev-window local grade (kit grade-local): net PnL +$31.78 (sim) / see
-STATUS.md for the grader's exact figure, 19 trades, max drawdown 1.92%
-(limit 25%). Both halves of the dev window are positive (+$23.88 / +$6.94),
-and the bot stays positive (+$30.48) if fees are doubled.
+The bot speaks agent-fun/bars-replay/v1 through the kit's Python shim,
+which owns the wire: one reply per batch, echoing its seq.
 """
 
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-
 import makefun_bars
 
 SYMBOL = "CBBTC"
-MIN_NOTIONAL = 100_000_000          # $100 in micro-USDC, the harness minimum
-ENTRY_TRANCHE = 100_000_000         # $100 per entry tranche
-ENTRY_TRANCHES = 10
-SLICE_NOTIONAL = 200_000_000        # $200 per rally slice
-MAX_SLIPPAGE_BPS = 100              # 1% past the latest close
-MEAN_WIN = 35                       # bars in the rolling mean
-DIP_BPS = 80                        # buy a slice back this far below the mean
-RALLY_BPS = 80                      # sell a slice this far above the mean
-BUYBACK_MAX_AGE = 240               # ... or 240 bars after its sell filled
+TRANCHE_QUOTE = 100_000_000  # $100 of notional per core tranche
+CORE_BARS = 10
+SLICE_QUOTE = 200_000_000  # $200 of notional per rally slice
 MAX_SLICES = 3
+MEAN_BARS = 35
+UP_BPS = 80  # sell when close is this far above the 35-bar mean
+DOWN_BPS = 80  # buy back when close is this far below the 35-bar mean
+REBUY_BARS = 240  # buy a slice back after this many bars, whatever the price
+MAX_SLIPPAGE_BPS = 1000  # 10%: wide enough that a one-minute move never rejects
+
+# Trailing closes (latest first is not needed; keep them in bar order).
+closes = []
+# How many tradable (non warm-up) bars with a fresh CBBTC bar have been seen.
+bars_seen = 0
+# How many core tranches have been bought.
+core_bought = 0
+# Open rally slices, in the order sold: {"sold_bar": int, "qty": int}.
+slices = []
 
 
-class Bot:
-    def __init__(self):
-        self.closes = []            # closes seen, oldest first
-        self.slices = []            # confirmed open slices: [sell_price, fill_bar, pending]
-        self.entry_fills = 0        # filled entry buys
-        self.order_no = 0           # monotonic client-id counter
+def _above(close, mean, bps):
+    """True when close sits at least bps above mean, in integer math."""
+    return close * 10000 >= mean * (10000 + bps)
 
-    def _next_id(self, kind):
-        self.order_no += 1
-        return "%s%d" % (kind, self.order_no)
 
-    def _qty_for_value(self, target_value, price):
-        # Quantity worth at least target_value at price, rounded up with a
-        # margin so integer truncation can never drop it under MIN_NOTIONAL.
-        qty = target_value * 10 ** (8 + 5) // (price * 10 ** 6)
-        return qty + qty // 50 + 1
+def _below(close, mean, bps):
+    """True when close sits at least bps below mean, in integer math."""
+    return close * 10000 <= mean * (10000 - bps)
 
-    def _mean(self):
-        n = len(self.closes)
-        if n >= MEAN_WIN:
-            return sum(self.closes[-MEAN_WIN:]) // MEAN_WIN
-        return self.closes[-1]
 
-    def on_batch(self, state, batch):
-        # 1. Fold in the fills of the orders decided on the previous batch.
-        for fill in batch.get("fills", []):
-            cid = fill.get("client_id", "")
-            status = fill.get("status")
-            if not cid or cid.startswith("_"):
-                continue
-            if status == "filled":
-                if cid.startswith("e"):
-                    self.entry_fills += 1
-                elif cid.startswith("s"):
-                    self.slices.append([int(fill["price"]), len(self.closes), False])
-                elif cid.startswith("b"):
-                    if self.slices:
-                        # the buyback closes the oldest slice that is not
-                        # already closed; pending flags are cleared below
-                        for sl in self.slices:
-                            if sl[2]:
-                                self.slices.remove(sl)
-                                break
-                        else:
-                            self.slices.pop(0)
-            elif status == "rejected" and cid.startswith("b"):
-                for sl in self.slices:
-                    if sl[2]:
-                        sl[2] = False
-                        break
-        # 2. Record this batch's bar.
-        for bar in batch.get("bars", []):
-            if bar.get("symbol") == SYMBOL:
-                self.closes.append(int(bar["c"]))
-        if state.warming_up:
-            return []
-        n = len(self.closes)
-        if n == 0:
-            return []
-        close = self.closes[-1]
-        mean = self._mean()
-        cash = state.cash
-        held = state.positions.get(SYMBOL)
-        qty = held.qty if held is not None else 0
+def _mean_35():
+    """Mean of the trailing 35 closes, truncated, or None before 35 bars."""
+    if len(closes) < MEAN_BARS:
+        return None
+    return sum(closes[-MEAN_BARS:]) // MEAN_BARS
 
-        # 3. Core entry: 10 tranches of $100 over the first bars.
-        if self.entry_fills < ENTRY_TRANCHES and cash >= ENTRY_TRANCHE:
-            return [{
-                "side": "buy",
-                "client_id": self._next_id("e"),
-                "symbol": SYMBOL,
-                "notional_quote_units": min(ENTRY_TRANCHE, cash),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            }]
 
-        # 4. Always buy back open slices: dip below the mean or age. Never
-        #    leave one stranded, whatever the bar count.
-        for sl in self.slices:
-            if sl[2]:
-                continue
-            _, fill_bar, _ = sl
-            dip = close * 10000 <= mean * (10000 - DIP_BPS)
-            aged = n - fill_bar >= BUYBACK_MAX_AGE
-            if dip or aged:
-                if cash >= MIN_NOTIONAL:
-                    sl[2] = True
-                    return [{
-                        "side": "buy",
-                        "client_id": self._next_id("b"),
-                        "symbol": SYMBOL,
-                        "notional_quote_units": min(SLICE_NOTIONAL, cash),
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    }]
+def _qty_for_value(state, quote_units):
+    """Quantity of the symbol worth quote_units at its latest close."""
+    price = state.close(SYMBOL)
+    if price is None or price <= 0:
+        return 0
+    sym = state.symbols[SYMBOL]
+    scale = state.hello["capital"]["quote_scale"]
+    return quote_units * 10 ** (sym["qty_scale"] + sym["price_scale"]) // (
+        price * 10 ** scale
+    )
 
-        # 5. Rally-sell phase: sell a slice when the close is far above the
-        #    rolling mean, until at most MAX_SLICES are out.
-        if self.entry_fills >= ENTRY_TRANCHES and qty > 0:
-            open_slices = [sl for sl in self.slices if not sl[2]]
-            if len(open_slices) < MAX_SLICES:
-                rally = close * 10000 >= mean * (10000 + RALLY_BPS)
-                if rally:
-                    q = self._qty_for_value(SLICE_NOTIONAL, close)
-                    q = min(q, qty)
-                    if q > 0 and state.value(SYMBOL, q) >= MIN_NOTIONAL:
-                        return [{
-                            "side": "sell",
-                            "client_id": self._next_id("s"),
-                            "symbol": SYMBOL,
-                            "qty": q,
-                            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                        }]
+
+def on_batch(state, batch):
+    global core_bought, bars_seen
+    if state.warming_up:
         return []
+    fresh = any(b.get("symbol") == SYMBOL for b in batch.get("bars", []))
+    if not fresh:
+        return []
+    close = state.close(SYMBOL)
+    if close is None:
+        return []
+    closes.append(close)
+    bars_seen += 1
+    orders = []
+
+    # Core: one $100 tranche per bar for the first ten bars.
+    if core_bought < CORE_BARS:
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": SYMBOL,
+                "notional_quote_units": TRANCHE_QUOTE,
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            }
+        )
+        core_bought += 1
+        return orders
+
+    mean = _mean_35()
+    if mean is None:
+        return orders
+
+    # Buy back slices that have mean-reverted or aged out, oldest first.
+    # Buys in one reply may together spend at most the cash on hand, so
+    # track what is left as each buyback is sized.
+    cash_left = state.cash
+    kept = []
+    for sl in slices:
+        reverted = _below(close, mean, DOWN_BPS)
+        aged = bars_seen - sl["sold_bar"] >= REBUY_BARS
+        if reverted or aged:
+            amount = SLICE_QUOTE if SLICE_QUOTE < cash_left else cash_left
+            if amount >= 1_000_000:  # at least the $1 minimum notional
+                orders.append(
+                    {
+                        "side": "buy",
+                        "symbol": SYMBOL,
+                        "notional_quote_units": amount,
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    }
+                )
+                cash_left -= amount
+            else:
+                kept.append(sl)
+        else:
+            kept.append(sl)
+    slices[:] = kept
+
+    # Sell one fresh rally slice while fewer than three are out and the
+    # position still holds at least a full slice's worth.
+    if len(slices) < MAX_SLICES and _above(close, mean, UP_BPS):
+        held = state.positions.get(SYMBOL)
+        if held is not None and state.value(SYMBOL, held.qty) >= SLICE_QUOTE:
+            qty = _qty_for_value(state, SLICE_QUOTE)
+            if qty > 0 and qty <= held.qty:
+                orders.append(
+                    {
+                        "side": "sell",
+                        "symbol": SYMBOL,
+                        "qty": qty,
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    }
+                )
+                slices.append({"sold_bar": bars_seen, "qty": qty})
+
+    return orders
 
 
-makefun_bars.run(Bot().on_batch)
+makefun_bars.run(on_batch)
